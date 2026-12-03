@@ -4097,7 +4097,7 @@
     // A teacher login must resolve to a real staff record: by the staff record chosen on the user,
     // otherwise by a staff record carrying the same email. No match means no access (never "everything").
     function findStaffForAccount(account, email) {
-      if (account.source === 'user' && account.staffId) {
+      if (account.staffId) {
         const byId = staffList.find(s => s.id === account.staffId);
         if (byId) return byId;
       }
