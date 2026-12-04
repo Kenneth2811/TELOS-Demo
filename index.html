@@ -4771,7 +4771,13 @@
       if (account.role === 'Class Teacher' || account.role === 'Subject Teacher') {
         currentStaffRecord = findStaffForAccount(account, email);
         if (!currentStaffRecord) {
-          return { success: false, message: 'Your login is not linked to a staff record yet. Ask an administrator to link it under Admin Settings > Users.' };
+          const why = !account.staffId
+            ? 'No staff record is chosen on this user.'
+            : (!staffList.length
+                ? 'The staff list came back empty for this login (staff may not have synced to the database, or access to it is blocked).'
+                : 'The staff record chosen on this user (' + account.staffId + ') was not found among ' + staffList.length + ' staff records.');
+          console.warn('Teacher login not linked:', { staffId: account.staffId, staffCount: staffList.length, email });
+          return { success: false, message: 'Your login is not linked to a staff record yet. ' + why + ' Ask an administrator to link it under Admin Settings > Users.' };
         }
       }
 
