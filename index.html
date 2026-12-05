@@ -5236,8 +5236,8 @@
 
       const meanPairs = teachers.length ? teachers.reduce((a, t) => a + t.pairs, 0) / teachers.length : 0;
       document.getElementById('dash-teachers').innerHTML = card('Teacher Workload', 'Class-subject assignments and students reached. Amber = 50% above the average load.',
-        teachers.length ? `<table class="w-full text-sm"><thead><tr><th class="${th}">Teacher</th><th class="${th}">Leads</th><th class="${th}">Classes</th><th class="${th}">Assignments</th><th class="${th}">Students</th></tr></thead><tbody class="divide-y divide-slate-100">` +
-          teachers.slice(0, 10).map(t => `<tr><td class="p-2 font-semibold">${esc(t.n)}</td><td class="p-2 text-xs">${esc(t.leads.join(', ') || '—')}</td><td class="p-2">${t.classes}</td><td class="p-2"><span class="px-2 py-0.5 rounded font-bold ${t.pairs > meanPairs * 1.5 ? 'bg-amber-100 text-amber-700' : 'bg-slate-100'}">${t.pairs}</span></td><td class="p-2">${t.kids}</td></tr>`).join('') + '</tbody></table>' : '<p class="text-sm text-slate-400">No teacher assignments yet.</p>');
+        teachers.length ? `<div class="max-h-[28rem] overflow-y-auto"><table class="w-full text-sm"><thead class="sticky top-0 bg-white"><tr><th class="${th}">Teacher</th><th class="${th}">Leads</th><th class="${th}">Classes</th><th class="${th}">Assignments</th><th class="${th}">Students</th></tr></thead><tbody class="divide-y divide-slate-100">` +
+          teachers.map(t => `<tr><td class="p-2 font-semibold">${esc(t.n)}</td><td class="p-2 text-xs">${esc(t.leads.join(', ') || '—')}</td><td class="p-2">${t.classes}</td><td class="p-2"><span class="px-2 py-0.5 rounded font-bold ${t.pairs > meanPairs * 1.5 ? 'bg-amber-100 text-amber-700' : 'bg-slate-100'}">${t.pairs}</span></td><td class="p-2">${t.kids}</td></tr>`).join('') + '</tbody></table></div>' : '<p class="text-sm text-slate-400">No teacher assignments yet.</p>');
 
       const q = (label, ok, total) => `<div class="flex items-center justify-between gap-3"><span class="text-sm text-slate-600 w-44">${label}</span>${bar(pct(ok, total))}</div>`;
       const allStu = studs, st = staffList;
