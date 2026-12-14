@@ -3988,6 +3988,7 @@
       }
       ensureRecordIds();
       normalizeSubjectAssignments();
+      normalizeAttendanceRecords();
       // If an academic year is already marked Active in Academic Setup &
       // Structure, let it govern systemSettings.academicYear from the very
       // first render (it's the single source of truth going forward).
@@ -4025,6 +4026,7 @@
       // Read-only role: never writes anything back.
       if (currentRole === 'Parent') return;
       ensureRecordIds();
+      normalizeAttendanceRecords();
 
       const collections = {
         staffList, studentList, classesStreams, academicYears, terms, subjects,
@@ -8163,7 +8165,27 @@
       return Math.round((present / opened) * 100);
     }
 
+    // "Term Days Opened" is ONE school-wide setting (Admin Settings). Every live attendance record is kept
+    // in step with it, so changing it updates every student, class and user, including records where
+    // attendance was already entered. Days present are kept, only capped at the new total if it is lower.
+    // Archived terms (Academic History) are snapshots and are deliberately never touched.
+    function normalizeAttendanceRecords() {
+      const days = parseInt(systemSettings.daysOpened) || 0;
+      let changed = false;
+      Object.keys(attendanceRecords || {}).forEach(id => {
+        const a = attendanceRecords[id];
+        if (!a || typeof a !== 'object') return;
+        const present = Math.min(Math.max(parseInt(a.present) || 0, 0), days);
+        if (a.opened !== days || a.present !== present || a.absent !== days - present) {
+          a.opened = days; a.present = present; a.absent = days - present;
+          changed = true;
+        }
+      });
+      return changed;
+    }
+
     function renderAttendanceTable() {
+      normalizeAttendanceRecords();
       const className = document.getElementById('attendance-class-select').value;
       const tbody = document.getElementById('attendance-table-body');
       tbody.innerHTML = '';
@@ -8196,6 +8218,7 @@
       if (!attStudent || !canEditAttendance(attStudent.class) || !getVisibleStudents().some(x => x.id === studentId)) return;
       if (!attendanceRecords[studentId]) attendanceRecords[studentId] = { opened: systemSettings.daysOpened, present: 0, absent: 0 };
       let present = parseInt(val) || 0;
+      attendanceRecords[studentId].opened = systemSettings.daysOpened;
       const opened = attendanceRecords[studentId].opened;
       if (present < 0) present = 0;
       if (present > opened) present = opened;
@@ -11447,6 +11470,16 @@
       const daysEl = document.getElementById('setting-days-opened');
       const headSigDateEl = document.getElementById('setting-head-signature-date');
 
+      // Lowering Days Opened below days already marked present would cap those students' attendance: confirm first.
+      if (daysEl) {
+        const newDays = parseInt(daysEl.value) || 60;
+        const willCap = Object.values(attendanceRecords || {}).filter(a => a && (parseInt(a.present) || 0) > newDays).length;
+        if (willCap && !confirm(`${willCap} student(s) have more days present than ${newDays}. Their days present will be reduced to ${newDays} so attendance stays valid.\n\nContinue?`)) {
+          showStatus('Settings not saved.', true);
+          return;
+        }
+      }
+
       if (nameEl) systemSettings.schoolName = nameEl.value;
       if (addressEl) systemSettings.address = addressEl.value;
       if (locationEl) systemSettings.location = locationEl.value;
@@ -11459,6 +11492,8 @@
       // Current Term is likewise controlled only by the Active term in
       // Academic Setup & Structure (see setActiveTerm() / saveTermRecord()).
       if (daysEl) systemSettings.daysOpened = parseInt(daysEl.value) || 60;
+      // Carry the new Days Opened to every student's live attendance, including entries already made.
+      normalizeAttendanceRecords();
 
       // Persist settings directly here rather than relying on refreshAllData()'s
       // trailing persistAllState() call. refreshAllData() runs a long chain of
@@ -11469,6 +11504,7 @@
       // settings change here guarantees it lands regardless of what happens
       // afterwards in the UI refresh.
       try {
+        if (currentRole === 'Admin') saveCollection('attendanceRecords', attendanceRecords);
         saveCollection('systemSettings', systemSettings);
         applySystemSettingsEverywhere();
       } catch (err) {
