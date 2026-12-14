@@ -2893,6 +2893,7 @@
         <div>
           <label class="block text-xs font-bold text-slate-600 uppercase mb-1">Class Teacher</label>
           <p id="cts-teacher-name" class="w-full bg-slate-100 border border-slate-200 rounded-lg p-2 text-sm font-bold text-brand-900">--</p>
+          <div id="cts-teacher-fix" class="hidden mt-2 bg-amber-50 border border-amber-200 rounded-lg p-2"></div>
         </div>
         <div>
           <label class="block text-xs font-bold text-slate-600 uppercase mb-1">Subjects this teacher teaches in this class</label>
@@ -4356,6 +4357,29 @@
         moved++;
       });
       return moved;
+    }
+    // Looser comparison so "MENSAH,  kofi" and "Mensah, Kofi" are recognised as the same person.
+    function normTeacherName(n) {
+      return String(n || '').toLowerCase().replace(/[,.]/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    // Run after a NEW staff member is added. Re-attaches them to classes/subjects that still point at a
+    // deleted staff member: the same name spelled a little differently is reconnected automatically, and
+    // for a teaching staff member, a class whose Class Teacher is gone is offered to them.
+    function reconnectNewStaff(newStaff) {
+      const key = normTeacherName(newStaff.name);
+      const stale = new Set();
+      classesStreams.forEach(c => { if (c.teacher && !staffNameExists(c.teacher)) stale.add(c.teacher); });
+      subjects.forEach(su => (su.classes || []).forEach(cn =>
+        getSubjectTeachersForClass(su, cn).forEach(t => { if (t && t !== 'Unassigned' && !staffNameExists(t)) stale.add(t); })));
+      stale.forEach(old => { if (normTeacherName(old) === key) renameTeacherEverywhere(old, newStaff.name); });
+      if (newStaff.role !== 'Teaching') return;
+      classesStreams.forEach(c => {
+        if (!c.teacher || staffNameExists(c.teacher)) return;
+        if (confirm(`${c.name} had "${c.teacher}" as Class Teacher, who is no longer on the staff list.\n\nMake ${newStaff.name} the Class Teacher of ${c.name}? Their subject assignments in this class will move to ${newStaff.name}, and everything already recorded for the class stays.`)) {
+          transferClassSubjectAssignments(c.teacher, newStaff.name, c.name);
+          c.teacher = newStaff.name;
+        }
+      });
     }
     // Names still assigned to subjects of a class that are no longer in the staff list (deleted staff).
     function orphanTeacherNamesInClass(className) {
@@ -5907,6 +5931,7 @@
       } else {
         staffList.push(data);
         noteIssuedId('STF', data.id);
+        reconnectNewStaff(data);
       }
 
       closeStaffModal();
@@ -10819,6 +10844,23 @@
       document.getElementById('cts-teacher-name').textContent = teacher || 'No class teacher assigned';
       container.innerHTML = '';
 
+      // A class whose Class Teacher is no longer on the staff list (renamed or deleted before names were
+      // carried over automatically) gets a picker here so it can be relinked in one step.
+      const fixBox = document.getElementById('cts-teacher-fix');
+      if (fixBox) {
+        if (teacher && !staffNameExists(teacher)) {
+          fixBox.classList.remove('hidden');
+          fixBox.innerHTML = `<p class="text-[11px] text-amber-800 font-semibold mb-1.5">"${esc(teacher)}" is no longer on the staff list (the name was changed or the teacher was deleted). Choose the current Class Teacher to relink this class. Their subject assignments and everything recorded for the class are kept.</p>
+            <select onchange="relinkClassTeacherFromModal(this.value)" class="w-full bg-white border border-amber-300 rounded-lg p-2 text-xs font-semibold">
+              <option value="">Choose staff member...</option>
+              ${staffList.filter(st => st.role === 'Teaching').map(st => `<option value="${esc(st.name)}">${esc(st.name)}</option>`).join('')}
+            </select>`;
+        } else {
+          fixBox.classList.add('hidden');
+          fixBox.innerHTML = '';
+        }
+      }
+
       if (!teacher) {
         container.innerHTML = `<p class="text-xs text-slate-400 italic p-1">This class has no class teacher. Add the class again with a Class Teacher under Classes &amp; Streams Management first.</p>`;
         saveBtn.disabled = true;
@@ -10852,6 +10894,17 @@
         `;
         container.appendChild(label);
       });
+    }
+
+    function relinkClassTeacherFromModal(newName) {
+      if (!newName) return;
+      const className = document.getElementById('cts-class').value;
+      const cls = classesStreams.find(c => c.name === className);
+      if (!cls) return;
+      transferClassSubjectAssignments(cls.teacher, newName, className);
+      cls.teacher = newName;
+      refreshAllData();
+      renderClassTeacherSubjectChecklist();
     }
 
     function saveClassTeacherSubjects(event) {
