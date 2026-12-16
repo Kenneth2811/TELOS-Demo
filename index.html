@@ -3647,10 +3647,7 @@
 
     // ---- Sync helpers (added for Supabase readiness) ----
     // PostgREST returns at most 1000 rows per request, so every read pages through the table.
-    const PAGE_SIZE = 1000, WRITE_CHUNK = 400, DELETE_CHUNK = 80;
-    const remoteLoaded = new Set();   // collections successfully read from Supabase this session
-    let lastSynced = {};              // key -> JSON last known to match Supabase
-    const pushChains = {};            // key -> promise chain so writes to one table never overlap
+    const PAGE_SIZE = 1000, WRITE_CHUNK = 400;
     function chunkArray(arr, n) { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; }
     async function selectAllRows(table, cols, orderCols) {
       let from = 0, all = [];
@@ -3710,114 +3707,24 @@
       return undefined;
     }
 
-    // Upserts the current rows (in chunks), then — only when allowDelete is true —
-    // removes rows no longer present. Upsert-first means a failure part-way never loses data.
-    // allowDelete is false for a collection that could not be read from Supabase this session,
-    // so a stale/partial local copy can never wipe rows it simply doesn't know about.
-    async function diffDeleteAndUpsert(table, idCol, rows, allowDelete) {
-      for (const part of chunkArray(rows, WRITE_CHUNK)) {
-        const { error } = await supabaseClient.from(table).upsert(part, { onConflict: idCol });
-        if (error) throw error;
-      }
-      if (!allowDelete) return;
-      const existing = await selectAllRows(table, idCol, [idCol]);
-      const keep = new Set(rows.map(r => r[idCol]));
-      const removed = existing.map(r => r[idCol]).filter(id => !keep.has(id));
-      for (const part of chunkArray(removed, DELETE_CHUNK)) {
-        const { error } = await supabaseClient.from(table).delete().in(idCol, part);
-        if (error) throw error;
-      }
-    }
-
-    // Same idea for assessment_scores' composite (student_id, subject_code) key.
-    async function diffDeleteAndUpsertComposite(table, cols, rows, allowDelete) {
-      for (const part of chunkArray(rows, WRITE_CHUNK)) {
-        const { error } = await supabaseClient.from(table).upsert(part, { onConflict: cols.join(',') });
-        if (error) throw error;
-      }
-      if (!allowDelete) return;
-      const keep = new Set(rows.map(r => `${r[cols[0]]}::${r[cols[1]]}`));
-      const existing = await selectAllRows(table, cols.join(','), cols);
-      const byOuter = {};
-      existing.forEach(r => {
-        if (!keep.has(`${r[cols[0]]}::${r[cols[1]]}`)) (byOuter[r[cols[0]]] = byOuter[r[cols[0]]] || []).push(r[cols[1]]);
-      });
-      for (const outer of Object.keys(byOuter)) {
-        for (const part of chunkArray(byOuter[outer], DELETE_CHUNK)) {
-          const { error } = await supabaseClient.from(table).delete().eq(cols[0], outer).in(cols[1], part);
-          if (error) throw error;
-        }
-      }
-    }
-
-    // Writes one collection to its Supabase table(s), in the row shape COLLECTION_CONFIG describes.
-    async function pushCollectionToSupabase(key, value, allowDelete) {
-      const cfg = COLLECTION_CONFIG[key];
-      if (!cfg) return;
-      const now = new Date().toISOString();
-
-      if (cfg.kind === 'array') {
-        const rows = (Array.isArray(value) ? value : []).filter(r => r && r[cfg.idField]).map(r => ({
-          id: r[cfg.idField],
-          ...(cfg.extraCols ? cfg.extraCols(r) : {}),
-          data: r,
-          updated_at: now
-        }));
-        await diffDeleteAndUpsert(cfg.table, 'id', rows, allowDelete);
-        return;
-      }
-      if (cfg.kind === 'nested') {
-        const obj = value || {};
-        const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-        const rows = [];
-        Object.keys(obj).forEach(outerId => {
-          Object.keys(obj[outerId] || {}).forEach(innerId => {
-            const rec = obj[outerId][innerId] || {};
-            rows.push({
-              [cfg.outerCol]: outerId, [cfg.innerCol]: innerId,
-              t1: num(rec.t1), t2: num(rec.t2), proj: num(rec.proj), exam: num(rec.exam),
-              updated_at: now
-            });
-          });
-        });
-        await diffDeleteAndUpsertComposite(cfg.table, [cfg.outerCol, cfg.innerCol], rows, allowDelete);
-        return;
-      }
-      if (cfg.kind === 'keyed' || cfg.kind === 'keyed_scalar' || cfg.kind === 'keyed_json') {
-        const obj = value || {};
-        const rows = Object.keys(obj).map(id => {
-          const row = { [cfg.idField]: id, updated_at: now };
-          if (cfg.kind === 'keyed') cfg.fields.forEach(f => {
-            let v = (obj[id] || {})[f];
-            // Numeric columns reject '' / non-numbers, which would fail the whole batch.
-            if (cfg.numeric) { const n = Number(v); v = Number.isFinite(n) ? n : 0; }
-            row[f] = v === undefined ? null : v;
-          });
-          else row[cfg.valueField] = obj[id] === undefined ? null : obj[id];
-          return row;
-        });
-        await diffDeleteAndUpsert(cfg.table, cfg.idField, rows, allowDelete);
-        return;
-      }
-      if (cfg.kind === 'singleton') {
-        const row = { id: 'singleton', updated_at: now };
-        row[cfg.valueField] = value;
-        const { error } = await supabaseClient.from(cfg.table).upsert(row, { onConflict: 'id' });
-        if (error) throw error;
-      }
-    }
-
     // Loads one collection: Supabase first (if configured), otherwise
     // localStorage, otherwise the given fallback (a brand-new, never-
     // populated install).
     async function loadCollection(key, fallback) {
+      if (isSupabaseConfigured()) await flushSyncQueue();   // finish uploads before reading
+      const value = await readCollection(key, fallback);
+      if (!isSupabaseConfigured() || !COLLECTION_CONFIG[key]) return value;
+      const merged = applyPending(key, value);
+      baseline[key] = snapshot(toRows(key, merged));
+      return merged;
+    }
+
+    async function readCollection(key, fallback) {
       if (isSupabaseConfigured() && COLLECTION_CONFIG[key]) {
         try {
           const result = await fetchCollectionFromSupabase(key);
-          remoteLoaded.add(key);
-          if (result !== undefined) { lastSynced[key] = JSON.stringify(result); return result; }
+          if (result !== undefined) return result;
         } catch (e) {
-          remoteLoaded.delete(key);
           console.warn(`Supabase load failed for "${key}", falling back to local storage.`, e);
         }
       }
@@ -3853,64 +3760,155 @@
     // value always wins; there's no point replaying five stale versions of
     // the same collection when only the latest matters), and flushed
     // automatically the moment connectivity returns.
-    const SYNC_QUEUE_KEY = 'telos_sync_queue';
+    // Only the rows THIS browser changed are ever uploaded or deleted. Uploading a whole
+    // collection let an old tab or old offline copy overwrite other people's newer scores.
+    const OUTBOX_KEY = 'telos_outbox_v2';
+    let outboxMemory = null;      // used if localStorage is full or blocked
+    let baseline = {};            // key -> {rowId: JSON} as this browser last read or saved it
+    let editCounter = 0;
 
     function isOnline() {
       return typeof navigator === 'undefined' || navigator.onLine !== false;
     }
 
-    function readSyncQueue() {
-      try {
-        const raw = localStorage.getItem(SYNC_QUEUE_KEY);
-        return raw ? JSON.parse(raw) : {};
-      } catch (e) {
-        return {};
-      }
-    }
+    // Older versions queued full snapshots. Keep a copy for recovery, but never upload it.
+    try {
+      const old = localStorage.getItem('telos_sync_queue');
+      if (old) { localStorage.setItem('telos_sync_queue_old', old); localStorage.removeItem('telos_sync_queue'); }
+    } catch (e) {}
 
-    function writeSyncQueue(queue) {
-      try {
-        localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(queue));
-      } catch (e) {
-        console.warn('Could not persist the offline sync queue:', e);
-      }
+    function readOutbox() {
+      if (outboxMemory) return outboxMemory;
+      try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}'); } catch (e) { return {}; }
     }
-
-    function queueForSync(key, value) {
-      const queue = readSyncQueue();
-      queue[key] = { value: value, del: remoteLoaded.has(key), queued_at: new Date().toISOString() };
-      writeSyncQueue(queue);
-      updateSyncStatusUI();
+    function writeOutbox(box) {
+      try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(box)); outboxMemory = null; }
+      catch (e) { outboxMemory = box; console.warn('Could not persist unsent changes:', e); }
     }
-
     function pendingSyncCount() {
-      return Object.keys(readSyncQueue()).length;
+      return Object.values(readOutbox()).reduce((n, rows) => n + Object.keys(rows).length, 0);
     }
 
-    // Pushes every queued collection to Supabase. Safe to call often — it's
-    // a no-op while offline, unconfigured, or already mid-flush, and each
-    // entry that fails again simply stays queued for the next attempt.
-    let syncInFlight = false;
-    async function flushSyncQueue() {
-      if (syncInFlight || !isSupabaseConfigured() || !isOnline()) return;
-      const queue = readSyncQueue();
-      const keys = Object.keys(queue);
-      if (keys.length === 0) { updateSyncStatusUI(); return; }
-      syncInFlight = true;
-      updateSyncStatusUI('syncing');
-      for (const key of keys) {
-        try {
-          await pushCollectionToSupabase(key, queue[key].value, !!queue[key].del);
-          lastSynced[key] = JSON.stringify(queue[key].value);
-          const latest = readSyncQueue();
-          delete latest[key];
-          writeSyncQueue(latest);
-        } catch (e) {
-          console.warn(`Sync retry failed for "${key}", will try again:`, e);
-        }
+    // Splits a collection into the database rows it represents: {rowId: row}.
+    function toRows(key, value) {
+      const cfg = COLLECTION_CONFIG[key], out = {};
+      const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+      if (cfg.kind === 'array') {
+        (Array.isArray(value) ? value : []).filter(r => r && r[cfg.idField]).forEach(r => {
+          out[r[cfg.idField]] = { id: r[cfg.idField], ...(cfg.extraCols ? cfg.extraCols(r) : {}), data: r };
+        });
+      } else if (cfg.kind === 'nested') {
+        Object.keys(value || {}).forEach(o => Object.keys(value[o] || {}).forEach(i => {
+          const row = { [cfg.outerCol]: o, [cfg.innerCol]: i };
+          cfg.fields.forEach(f => { row[f] = num((value[o][i] || {})[f]); });
+          out[JSON.stringify([o, i])] = row;
+        }));
+      } else if (cfg.kind === 'singleton') {
+        if (value !== undefined && value !== null) out.singleton = { id: 'singleton', [cfg.valueField]: value };
+      } else {
+        Object.keys(value || {}).forEach(id => {
+          const row = { [cfg.idField]: id };
+          if (cfg.kind === 'keyed') cfg.fields.forEach(f => {
+            const v = (value[id] || {})[f];
+            row[f] = cfg.numeric ? num(v) : (v === undefined ? null : v);
+          });
+          else row[cfg.valueField] = value[id] === undefined ? null : value[id];
+          out[id] = row;
+        });
       }
-      syncInFlight = false;
-      updateSyncStatusUI();
+      return out;
+    }
+    function snapshot(rows) {
+      const out = {};
+      Object.keys(rows).forEach(id => { out[id] = JSON.stringify(rows[id]); });
+      return out;
+    }
+
+    // Re-applies changes not yet uploaded on top of freshly loaded data.
+    function applyPending(key, value) {
+      const pending = readOutbox()[key];
+      if (!pending) return value;
+      const cfg = COLLECTION_CONFIG[key];
+      if (cfg.kind === 'singleton') return pending.singleton && pending.singleton.row ? pending.singleton.row[cfg.valueField] : value;
+      if (cfg.kind === 'array') {
+        const map = new Map((value || []).map(r => [String(r[cfg.idField]), r]));
+        Object.keys(pending).forEach(id => pending[id].row ? map.set(id, pending[id].row.data) : map.delete(id));
+        return [...map.values()];
+      }
+      const out = value || {};
+      Object.keys(pending).forEach(id => {
+        const row = pending[id].row;
+        if (cfg.kind === 'nested') {
+          const [o, i] = JSON.parse(id);
+          if (row) { (out[o] = out[o] || {})[i] = Object.fromEntries(cfg.fields.map(f => [f, row[f]])); }
+          else if (out[o]) delete out[o][i];
+        } else if (!row) delete out[id];
+        else out[id] = cfg.kind === 'keyed' ? Object.fromEntries(cfg.fields.map(f => [f, row[f]])) : row[cfg.valueField];
+      });
+      return out;
+    }
+
+    async function sendChange(key, id, row) {
+      const cfg = COLLECTION_CONFIG[key];
+      const conflict = cfg.kind === 'nested' ? `${cfg.outerCol},${cfg.innerCol}`
+        : (cfg.kind === 'array' || cfg.kind === 'singleton') ? 'id' : cfg.idField;
+      let res;
+      if (row) {
+        res = await supabaseClient.from(cfg.table).upsert({ ...row, updated_at: new Date().toISOString() }, { onConflict: conflict });
+      } else if (cfg.kind === 'nested') {
+        const [o, i] = JSON.parse(id);
+        res = await supabaseClient.from(cfg.table).delete().eq(cfg.outerCol, o).eq(cfg.innerCol, i);
+      } else {
+        res = await supabaseClient.from(cfg.table).delete().eq(conflict, id);
+      }
+      if (res.error) throw res.error;
+    }
+
+    // Uploads unsent changes. Upserts go in batches; if a batch is refused, its rows are
+    // retried one at a time so a single bad row cannot block everyone else's scores.
+    async function sendPending() {
+      if (!isSupabaseConfigured() || !isOnline()) return;
+      const box = readOutbox();
+      for (const key of Object.keys(box)) {
+        const cfg = COLLECTION_CONFIG[key];
+        if (!cfg) continue;
+        const entries = Object.entries(box[key]);
+        const done = [];
+        const single = async ([id, c]) => {
+          try { await sendChange(key, id, c.row); done.push([id, c]); }
+          catch (e) { console.warn(`Save failed for "${key}", will retry:`, e); }
+        };
+        const upserts = entries.filter(([, c]) => c.row);
+        const conflict = cfg.kind === 'nested' ? `${cfg.outerCol},${cfg.innerCol}`
+          : (cfg.kind === 'array' || cfg.kind === 'singleton') ? 'id' : cfg.idField;
+        for (const part of chunkArray(upserts, WRITE_CHUNK)) {
+          const now = new Date().toISOString();
+          try {
+            const { error } = await supabaseClient.from(cfg.table).upsert(part.map(([, c]) => ({ ...c.row, updated_at: now })), { onConflict: conflict });
+            if (error) throw error;
+            done.push(...part);
+          } catch (e) {
+            for (const entry of part) await single(entry);
+          }
+        }
+        for (const entry of entries.filter(([, c]) => !c.row)) await single(entry);
+        // Remove only what was sent and has not been edited again since.
+        const latest = readOutbox();
+        done.forEach(([id, c]) => {
+          if (latest[key] && latest[key][id] && JSON.stringify(latest[key][id]) === JSON.stringify(c)) delete latest[key][id];
+        });
+        if (latest[key] && !Object.keys(latest[key]).length) delete latest[key];
+        writeOutbox(latest);
+      }
+    }
+
+    let sendChain = Promise.resolve();
+    function flushSyncQueue() {
+      sendChain = sendChain.then(async () => {
+        if (pendingSyncCount()) { updateSyncStatusUI('syncing'); await sendPending(); }
+        updateSyncStatusUI();
+      }).catch(e => console.warn('Sync failed, will try again:', e));
+      return sendChain;
     }
 
     // Small badge in the sidebar (next to the role badge) so it's always
@@ -3966,34 +3964,30 @@
       updateSyncStatusUI();
     }
 
-    // Persists one collection. Always mirrors to localStorage first (so
-    // nothing is ever lost even in local-testing mode), then — when
-    // Supabase is configured — either pushes it immediately or, if that
-    // fails or the browser is offline, queues it for automatic retry.
+    // Persists one collection: mirrors it locally, records which rows changed since this
+    // browser last read or saved them, and uploads only those.
     function saveCollection(key, value) {
       localSave(key, value);
       if (!isSupabaseConfigured() || !COLLECTION_CONFIG[key]) { updateSyncStatusUI(); return; }
-      const json = JSON.stringify(value);
-      // Nothing changed since the last successful sync: skip the network entirely.
-      if (lastSynced[key] === json && !readSyncQueue()[key]) { updateSyncStatusUI(); return; }
-      if (!isOnline()) { queueForSync(key, value); return; }
-      const run = () => pushCollectionToSupabase(key, value, remoteLoaded.has(key))
-        .then(() => {
-          lastSynced[key] = json;
-          const q = readSyncQueue();
-          if (q[key]) { delete q[key]; writeSyncQueue(q); }
-          updateSyncStatusUI();
-        })
-        .catch(e => { console.warn(`Supabase save failed for "${key}", queued for retry:`, e); queueForSync(key, value); });
-      pushChains[key] = (pushChains[key] || Promise.resolve()).then(run);
+      const rows = toRows(key, value), now = snapshot(rows), before = baseline[key] || {};
+      const changed = Object.keys(now).filter(id => now[id] !== before[id]);
+      // A missing singleton is not a deletion.
+      const removed = COLLECTION_CONFIG[key].kind === 'singleton' ? [] : Object.keys(before).filter(id => !(id in now));
+      if (!changed.length && !removed.length) { updateSyncStatusUI(); return; }
+      const box = readOutbox(), pending = box[key] = box[key] || {};
+      changed.forEach(id => { pending[id] = { row: JSON.parse(now[id]) }; });
+      removed.forEach(id => { pending[id] = { row: null }; });
+      writeOutbox(box);
+      baseline[key] = now;
+      editCounter++;
+      flushSyncQueue();
     }
 
     // Hydrates every piece of app state before the app renders. Runs once
     // on page load. A fresh install (nothing in Supabase or localStorage
     // yet) simply starts with empty collections — no hardcoded demo data.
     async function loadAllState() {
-      remoteLoaded.clear();
-      lastSynced = {};
+      baseline = {};
       staffList = await loadCollection('staffList', []);
       studentList = await loadCollection('studentList', []);
       classesStreams = await loadCollection('classesStreams', []);
@@ -8184,13 +8178,40 @@
       if (parsedVal < 0) parsedVal = 0;
       if (maxScores[field] !== undefined && parsedVal > maxScores[field]) parsedVal = maxScores[field];
       assessmentScores[studentId][subjectCode][field] = parsedVal;
+      saveCollection('assessmentScores', assessmentScores);   // save at once, no button needed
       renderScoresTable();
     }
 
-    function saveAssessmentScores() {
+    async function saveAssessmentScores() {
       persistAllState();
-      alert('Continuous assessment and examination scores successfully saved to database!');
+      await flushSyncQueue();
+      const waiting = Object.keys(readOutbox().assessmentScores || {}).length;
+      alert(!isSupabaseConfigured() ? 'Scores saved on this device.'
+        : waiting ? `${waiting} score record(s) are NOT yet in the database. They are kept on this device and will be retried. Check your internet connection and do not clear your browser data.`
+        : 'Scores successfully saved to the database.');
     }
+
+    // Keeps an open tab showing other people's latest scores.
+    let refreshingScores = false;
+    async function refreshScoresFromServer() {
+      if (refreshingScores || !currentRole || !isSupabaseConfigured() || !isOnline() || document.hidden) return;
+      if (document.activeElement && document.activeElement.closest('#scores-table-body')) return;
+      refreshingScores = true;
+      try {
+        await flushSyncQueue();
+        const before = editCounter;
+        const fresh = await fetchCollectionFromSupabase('assessmentScores');
+        const typing = document.activeElement && document.activeElement.closest('#scores-table-body');
+        if (before === editCounter && !typing) {
+          assessmentScores = applyPending('assessmentScores', fresh);
+          baseline.assessmentScores = snapshot(toRows('assessmentScores', assessmentScores));
+          if (document.getElementById('score-subject-select').value) renderScoresTable();
+        }
+      } catch (e) { console.warn('Could not refresh scores:', e); }
+      refreshingScores = false;
+    }
+    setInterval(refreshScoresFromServer, 60000);
+    document.addEventListener('visibilitychange', refreshScoresFromServer);
 
     // --- Attendance Logic ---
     // Attendance percentage = Days Present / Term Days Opened, as a whole-number percent.
@@ -8260,6 +8281,7 @@
       if (inputEl) inputEl.value = present;
       attendanceRecords[studentId].present = present;
       attendanceRecords[studentId].absent = attendanceRecords[studentId].opened - present;
+      saveCollection('attendanceRecords', attendanceRecords);
       document.getElementById(`absent-${studentId}`).textContent = attendanceRecords[studentId].absent;
       document.getElementById(`percent-${studentId}`).textContent = `${attendancePercent(present, opened)}%`;
     }
@@ -12143,5 +12165,51 @@
       catch (e) { dmFetched.delete(id); }
     }
   </script>
+<script>
+  // AUTO-UPDATE: when a new index.html is uploaded, open tabs reload themselves once it is safe.
+  (function () {
+    if (location.protocol.indexOf('http') !== 0) return;
+    const url = location.pathname;
+    let loaded = null, waiting = false, lastActivity = Date.now();
+    ['input', 'keydown', 'pointerdown', 'touchstart', 'scroll'].forEach(n =>
+      document.addEventListener(n, () => { lastActivity = Date.now(); }, { capture: true, passive: true }));
+
+    async function serverVersion() {
+      try {
+        const r = await fetch(url + '?v=' + Date.now(), { method: 'HEAD', cache: 'no-store' });
+        return r.ok ? (r.headers.get('etag') || r.headers.get('last-modified')) : null;
+      } catch (e) { return null; }
+    }
+    function banner() {
+      if (document.getElementById('update-banner')) return;
+      const b = document.createElement('div');
+      b.id = 'update-banner';
+      b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483000;background:#4f46e5;color:#fff;text-align:center;padding:6px 10px;font:600 13px system-ui,Arial';
+      b.textContent = 'A system update is ready. This page will refresh by itself when you pause.';
+      document.body.appendChild(b);
+    }
+    async function applyWhenSafe() {
+      if (!waiting || !navigator.onLine) return;
+      const el = document.activeElement;
+      const typing = el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+      const modalOpen = [...document.querySelectorAll('[id*="modal"]')].some(m => m.getClientRects().length);
+      const idle = Date.now() - lastActivity > 120000;
+      if (!idle || typing || modalOpen || pendingSyncCount() > 0) return;
+      waiting = false;
+      try { await fetch(url, { cache: 'reload' }); } catch (e) { waiting = true; return; }
+      location.reload();
+    }
+    async function check() {
+      const v = await serverVersion();
+      if (!v) return;
+      if (loaded === null) loaded = v;
+      else if (v !== loaded) { waiting = true; banner(); }
+    }
+    check();
+    setInterval(check, 5 * 60 * 1000);
+    setInterval(applyWhenSafe, 15000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+  })();
+</script>
 </body>
 </html>
