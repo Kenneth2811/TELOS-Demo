@@ -8367,6 +8367,20 @@
       generateBulkReportCardsPDF(ids, `${className}-all`);
     }
 
+    let bulkPdfBusy = false;
+
+    function showBulkPdfProgress(done, total) {
+      let box = document.getElementById('bulk-pdf-progress');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'bulk-pdf-progress';
+        box.setAttribute('role', 'status');
+        box.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:99999;background:#0f172a;color:#fff;padding:12px 20px;border-radius:10px;font-size:13px;font-weight:700;white-space:nowrap;box-shadow:0 8px 24px rgba(0,0,0,.3);';
+        document.body.appendChild(box);
+      }
+      box.textContent = done ? `Preparing report card ${done} of ${total}… please wait` : 'Preparing download… please wait';
+    }
+
     // Builds and captures one off-screen report-card page per student (reusing the same
     // computed values as the on-screen report card), one student at a time, and hands
     // the whole stack to jsPDF as one PDF with each student on a fresh page.
@@ -8381,17 +8395,23 @@
     // than a single off-screen report card in the DOM at once, so there's nothing left
     // for a later capture to collide with.
     function generateBulkReportCardsPDF(studentIds, filenameTag) {
+      if (bulkPdfBusy) return;               // ignore repeat clicks while a PDF is being built
       const busyBtnIds = ['btn-download-selected-reports', 'btn-download-all-reports', 'btn-export-terminal-report'];
       busyBtnIds.forEach(id => { const b = document.getElementById(id); if (b) b.disabled = true; });
 
       const students = studentIds.map(id => studentList.find(x => x.id === id)).filter(Boolean);
       const finish = () => {
+        bulkPdfBusy = false;
+        document.getElementById('bulk-pdf-progress')?.remove();
         busyBtnIds.forEach(id => { const b = document.getElementById(id); if (b) b.disabled = false; });
       };
       if (!students.length) { finish(); return; }
 
       const safeTag = String(filenameTag).replace(/[^a-z0-9-]+/gi, '-');
       const filename = `report-cards-${safeTag}-${new Date().toISOString().slice(0, 10)}.pdf`;
+
+      bulkPdfBusy = true;
+      showBulkPdfProgress(0, students.length);
 
       captureReportCardsToSinglePagePDF(students, filename)
         .then(finish)
@@ -8421,10 +8441,13 @@
       const seed = document.createElement('div');
       seed.style.cssText = 'width:2px;height:2px;background:#fff';
       const pdf = await html2pdf()
-        .set({ ...capture, jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' } })
+        .set({ ...capture, html2canvas: { ...capture.html2canvas,
+          ignoreElements: el => el.parentElement === document.body && !el.classList.contains('html2pdf__overlay') && el.tagName !== 'STYLE' }, jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' } })
         .from(seed).toPdf().get('pdf');
 
+
       for (let i = 0; i < students.length; i++) {
+        showBulkPdfProgress(i + 1, students.length);
         const page = document.createElement('div');
         page.style.cssText = 'position:absolute;left:-10000px;top:0;width:800px;background:#fff;';
         page.innerHTML = buildReportCardMarkup(students[i]);
@@ -8466,7 +8489,10 @@
         const fullH = Math.ceil(Math.max(page.scrollHeight, page.offsetHeight)) + 40;
         const fullW = Math.max(1100, window.innerWidth, Math.ceil(Math.max(page.scrollWidth, page.offsetWidth)));
         const canvas = await html2canvas(page, {
-          ...capture.html2canvas, scrollX: 0, scrollY: 0, windowWidth: fullW, windowHeight: fullH
+          ...capture.html2canvas, scrollX: 0, scrollY: 0, windowWidth: fullW, windowHeight: fullH,
+          // Copy only this card and the page styles, not the whole app, for each student.
+          ignoreElements: el => !(el === page || page.contains(el) || el.contains(page) ||
+            ['HEAD', 'STYLE', 'LINK', 'META'].includes(el.tagName))
         });
         document.body.removeChild(page);
 
